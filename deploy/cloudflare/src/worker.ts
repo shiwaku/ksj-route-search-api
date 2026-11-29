@@ -14,7 +14,42 @@ export class RouteContainer extends Container<Env> {
     // 発表の日だけ延ばせるよう wrangler.jsonc の vars で変える（issue #27）。
     // クラスフィールドに書くと super() の後で上書きされるので、options で渡す
     super(ctx, env, { sleepAfter: env.SLEEP_AFTER || "10m" });
+    this.idleMs = parseDuration(env.SLEEP_AFTER || "10m");
   }
+
+  // 寝るときの見張り（2026-11-28）。ライブラリは処理中のリクエストを数え、0 でないと寝かせない。
+  // 起こしている途中でブラウザが打ち切ったリクエストが「処理中」のまま残り、最後のリクエストから
+  // 18 時間以上起き続けた。最後のリクエストから sleepAfter たったら、数に関係なくここで止める
+  private idleMs: number;
+  private lastRequestAt = 0;
+  private idleCheckPending = false;
+
+  override async fetch(request: Request): Promise<Response> {
+    this.lastRequestAt = Date.now();
+    if (!this.idleCheckPending) {
+      this.idleCheckPending = true;
+      await this.schedule(Math.ceil(this.idleMs / 1000) + 60, "checkIdle");
+    }
+    return super.fetch(request);
+  }
+
+  async checkIdle(): Promise<void> {
+    const idle = Date.now() - this.lastRequestAt;
+    if (idle < this.idleMs) {
+      await this.schedule(Math.ceil((this.idleMs - idle) / 1000) + 60, "checkIdle");
+      return;
+    }
+    this.idleCheckPending = false;
+    console.log(`idle ${Math.round(idle / 1000)}s, stopping container`);
+    await this.stop();
+  }
+}
+
+// "30s" / "10m" / "6h" をミリ秒に。読めなければ 10 分
+function parseDuration(s: string): number {
+  const m = /^(\d+)\s*([smh])$/.exec(s.trim());
+  if (!m) return 10 * 60 * 1000;
+  return Number(m[1]) * { s: 1000, m: 60_000, h: 3_600_000 }[m[2] as "s" | "m" | "h"];
 }
 
 interface Env {
